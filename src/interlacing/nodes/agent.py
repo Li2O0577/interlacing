@@ -343,6 +343,7 @@ class AgentNode(Node):
                 raise NodeError(f"{id}: repairs must be a whole number, 0 or more")
             self.repairs = repairs
         self.messages: list[dict] = []
+        self.last_response: dict[str, Any] = {}
         self.usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
         self._sends = [port.name for port in sends]
         self.resident = bool(resident)
@@ -379,10 +380,13 @@ class AgentNode(Node):
 
     def reset(self) -> None:
         self.messages = []
+        self.last_response = {}
         self.board = self._fresh_board()
 
     def snapshot(self) -> Mapping:
         kept: dict[str, Any] = {"messages": self.messages, "usage": self.usage} if self.memory else {"usage": self.usage}
+        if self.last_response:
+            kept["last_response"] = self.last_response
         if self.hire:
             kept = {**kept, "hires": self.hires, "hired": dict(self.hired),
                     **({"leaving": dict(self.leaving)} if self.leaving else {})}
@@ -391,6 +395,7 @@ class AgentNode(Node):
     def restore(self, state: Mapping) -> None:
         self.messages = list(state.get("messages", []))
         self.usage = dict(state.get("usage", self.usage))
+        self.last_response = dict(state.get("last_response", {}))
         self.hires, self.hired = int(state.get("hires", self.hires)), dict(state.get("hired", self.hired))
         self.leaving = {name: list(ids) for name, ids in state.get("leaving", {}).items()}
         if "board" in state:
@@ -590,21 +595,7 @@ class AgentNode(Node):
                 if not isinstance(kept, list) or not kept:
                     raise NodeError("memory must return the conversation: a list of messages that is not empty")
                 messages[:] = kept
-            result = self.model.chat(self.system, messages, self._tools(ctx), self.max_tokens)
-            spent_in, spent_out = getattr(result, "input_tokens", 0) or 0, getattr(result, "output_tokens", 0) or 0
-            self.usage["calls"] += 1
-            self.usage["input_tokens"] += spent_in
-            self.usage["output_tokens"] += spent_out
-            ctx.use(calls=1, input_tokens=spent_in, output_tokens=spent_out, tokens=spent_in + spent_out)
-            text, calls = getattr(result, "text", "") or "", list(getattr(result, "tool_calls", None) or ())
-            message: dict[str, Any] = {"role": "assistant", "content": text}
-            if calls:
-                message["tool_calls"] = [{"id": call.get("id", ""), "name": call["name"], "args": call.get("args") or {}}
-                                         for call in calls]
-            thought = getattr(result, "thinking_blocks", None)
-            if thought:     # a service that thinks between tool calls wants its thinking back with the next request
-                message["thinking_blocks"] = list(thought)
-            messages.append(message)
+            message, calls = self._ask(ctx, messages)
             if not calls:
                 if self._choose:
                     self.messages = messages if self.memory else []
@@ -613,7 +604,7 @@ class AgentNode(Node):
                     return None
                 try:
                     try:
-                        answer = self._closing(text)
+                        answer = self._closing(message["content"])
                     except NodeError as exc:
                         if unparsed <= 0:
                             raise
@@ -770,6 +761,12 @@ class AgentNode(Node):
         self.usage["output_tokens"] += spent_out
         ctx.use(calls=1, input_tokens=spent_in, output_tokens=spent_out, tokens=spent_in + spent_out)
         text, calls = getattr(result, "text", "") or "", list(getattr(result, "tool_calls", None) or ())
+        reason = getattr(result, "stop_reason", "")
+        self.last_response = {**getattr(result, "request_settings", {}), "stop_reason": reason,
+                              "input_tokens": spent_in, "output_tokens": spent_out}
+        if reason in ("max_tokens", "length"):
+            self.last_response["partial_text"] = text
+            raise NodeError(f"incomplete model response ({reason}, {spent_out} output tokens)")
         message: dict[str, Any] = {"role": "assistant", "content": text}
         if calls:
             message["tool_calls"] = [{"id": call.get("id", ""), "name": call["name"], "args": call.get("args") or {}}
@@ -878,6 +875,8 @@ class AgentNode(Node):
         return value
 
     def _closing(self, text: str) -> Any:
+        if not text.strip():
+            raise NodeError("the model returned no final answer")
         if not self.json:
             return text
         text = text.strip()

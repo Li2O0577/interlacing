@@ -228,3 +228,52 @@ def test_a_stream_cut_short_is_not_taken_for_the_answer(service):
     there = service((200, cut), (200, cut), (200, said('the whole answer')))
     result = AnthropicProvider('key', 'm', there.url).chat('', USER, [], on_text=lambda text: None)
     assert result.text == 'the whole answer' and len(there.asked) == 3
+
+
+def test_max_effort_and_tool_turn_compatibility(service):
+    there = service((200, said()))
+    model = AnthropicProvider('key', 'm', there.url)
+    model.thinking, model.timeout = 'max', 12
+    result = model.chat('', USER, [], 7000)
+    body = there.asked[0]['body']
+    assert body['thinking'] == {'type': 'adaptive'} and body['output_config'] == {'effort': 'max'}
+    assert result.request_settings == {'model': 'm', 'thinking': body['thinking'], 'output_config': body['output_config'],
+                                       'max_tokens': 7000, 'timeout': 12}
+    step = {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c', 'name': 'lookup', 'args': {}}]}
+    reply = {'role': 'tool', 'tool_call_id': 'c', 'content': 'ok'}
+    assert 'thinking' not in model._body('', USER + [step, reply], [], 7000)
+    step['thinking_blocks'] = [{'type': 'thinking', 'thinking': 'x', 'signature': 'sig'}]
+    body = model._body('', USER + [step, reply], [], 7000)
+    assert body['messages'][-2]['content'][0] == step['thinking_blocks'][0]
+
+
+@pytest.mark.parametrize('provider,event', [
+    (AnthropicProvider, {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}),
+    (OpenAICompatProvider, {'choices': [{'delta': {}, 'finish_reason': 'stop'}]}),
+])
+@pytest.mark.parametrize('stream', [False, True])
+def test_request_timeout_reaches_transport(monkeypatch, service, provider, event, stream):
+    reply = said() if provider is AnthropicProvider else chose()
+    there = service((200, [event] if stream else reply))
+    used = []
+    open_url = providers.urllib.request.urlopen
+
+    def capture(request, timeout):
+        used.append(timeout)
+        return open_url(request, timeout=timeout)
+
+    monkeypatch.setattr(providers.urllib.request, 'urlopen', capture)
+    model = provider('key', 'm', there.url)
+    model.timeout = 17
+    result = model.chat('', USER, [], on_text=lambda chunk: None) if stream else model.chat('', USER, [])
+    assert used == [17] and result.request_settings['timeout'] == 17
+
+
+def test_provider_registry_passes_model_settings_through():
+    config = {'id': 'desk', 'type': 'anthropic', 'api_key': 'key', 'thinking': 'max', 'timeout': 12.5}
+    model = providers.build('desk:solver', [config])
+    assert model.thinking == 'max' and model.timeout == 12.5
+    with pytest.raises(ProviderError, match='timeout'):
+        providers.build('desk:solver', [{**config, 'timeout': -1}])
+    with pytest.raises(ProviderError, match='unsupported thinking level'):
+        providers.build('desk:solver', [{**config, 'type': 'openai_compat'}])

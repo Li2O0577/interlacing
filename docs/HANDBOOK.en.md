@@ -330,3 +330,11 @@ All names below are available directly from `interlacing`. For the installed sig
 | `spec` | `Catalog`, `SpecError`, `SpawnNode`, `dump`, `load` |
 
 `Schema` describes accepted values. `Invalid` reports an output rejected during emission; `NodeError` covers node errors. `OverBudget` signals an exceeded usage limit. `Transport` is the hook for moving envelope bodies. `File` implements the path protocol and `FileOf` restricts accepted files. `__version__` identifies the installed release.
+
+### Validating a model answer before delivery
+
+An `AgentNode` stops with a `RunError` when the service reports `max_tokens` or `length`. Its dependents receive no output from that response and its tool calls do not run. Inspect `agent.last_response["partial_text"]` for the unfinished text. A blank final answer on a single output goes through the node's bounded answer repairs. A complete tool call can still have an empty text body.
+
+For a model that supports Anthropic adaptive thinking, set `provider.thinking = "max"` and choose the output cap with `AgentNode(..., max_tokens=...)`. Set `provider.timeout` in seconds for either streaming or ordinary chat. The provider registry also accepts `thinking` and `timeout`. Built-in HTTP chat providers report the settings sent for the last response, the stop reason and token usage through `agent.last_response`.
+
+To require a domain check before delivery, attach a checker to the output with `Port("proof", str, check=verify, repairs=1)`. Return `True` on success or a diagnostic string for the model to act on. With Lean 4 on your PATH, run `python examples/review/lean_proof.py` from the repository. The example uses a scripted model, sends the actual compiler error back, and emits the corrected proof after Lean accepts it.
