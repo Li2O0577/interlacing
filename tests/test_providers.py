@@ -276,4 +276,4 @@ def test_provider_registry_passes_model_settings_through():
     with pytest.raises(ProviderError, match='timeout'):
         providers.build('desk:solver', [{**config, 'timeout': -1}])
     with pytest.raises(ProviderError, match='unsupported thinking level'):
-        providers.build('desk:solver', [{**config, 'type': 'openai_compat'}])
+        providers.build('desk:solver', [{**config, 'type': 'openai_compat', 'base_url': 'http://localhost'}])
