@@ -205,3 +205,32 @@ def test_a_turn_that_fails_leaves_nothing_in_the_conversation_and_fenced_json_is
 
     fenced = AgentNode('j', FakeProvider(lambda system, messages, tools: ChatResult(text='```json\n{"n": 1}\n```\n')), json=True, repairs=0)
     assert Engine(GraphBuilder().add(fenced).input('in', 'j.task').output('out', 'j.out').compile(DEFAULT), DEFAULT).run({'in': 'x'}).last('out') == {'n': 1}
+
+
+@pytest.mark.parametrize('reason,text', [('max_tokens', ''), ('length', 'def truncated(')])
+def test_truncated_responses_never_reach_dependents(reason, text):
+    reached = []
+    response = ChatResult(text=text, output_tokens=20000, stop_reason=reason)
+    agent = AgentNode('solver', scripted(response))
+    graph = Chain(agent, fn('consumer', reached.append)).build(DEFAULT)
+    with pytest.raises(RunError, match=f'incomplete model response .{reason}') as failure:
+        run(graph, {'in': 'solve'})
+    assert not reached and not agent.messages
+    assert failure.value.used['output_tokens'] == 20000
+    assert agent.last_response['partial_text'] == text
+
+
+def test_incomplete_tool_call_never_executes():
+    reached = []
+    response = say(work={'x': 5})
+    response.stop_reason = 'max_tokens'
+    agent = AgentNode('solver', scripted(response), tools=[Tool.of(reached.append, name='work')])
+    with pytest.raises(RunError, match='incomplete model response'):
+        run(Chain(agent).build(DEFAULT), {'in': 'solve'})
+    assert not reached
+
+
+def test_blank_plain_text_uses_bounded_answer_repairs():
+    agent = AgentNode('solver', scripted(say('  '), say('repaired')))
+    result = run(Chain(agent).build(DEFAULT), {'in': 'solve'})
+    assert result.last('out') == 'repaired' and agent.usage['calls'] == 2

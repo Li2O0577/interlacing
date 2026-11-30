@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -38,8 +39,15 @@ class ChatResult:
     reasoning: str = ""        # the model's visible thinking, when the provider returns it (shown folded in the UI)
     thinking_blocks: list = field(default_factory=list)   # Anthropic thinking blocks, sent back in later steps
 
+    request_settings: dict = field(default_factory=dict)
 
-THINKING_LEVELS = ("default", "low", "medium", "high")
+
+def _request_settings(body: dict, timeout: float) -> dict:
+    keys = ("model", "max_tokens", "thinking", "output_config", "reasoning_effort")
+    return {**{k: body[k] for k in keys if k in body}, "timeout": timeout}
+
+
+THINKING_LEVELS = ("default", "low", "medium", "high", "max")
 THINKING_BUDGETS = {"low": 2048, "medium": 8000, "high": 24000}
 
 
@@ -102,12 +110,12 @@ def _post(url: str, body: dict, headers: dict, timeout: float = TIMEOUT, attempt
     raise last_error
 
 
-def _sse(url: str, body: dict, headers: dict):
+def _sse(url: str, body: dict, headers: dict, timeout: float):
     """POST with ``stream: true`` and yield the JSON payload of each server-sent event."""
     request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
         "Content-Type": "application/json", "Accept": "text/event-stream", **headers})
     try:
-        resp = urllib.request.urlopen(request, timeout=TIMEOUT)
+        resp = urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         error = ProviderError(f"the model service answered {exc.code}: {exc.read(3000).decode('utf-8', 'replace')[:500]}")
         if exc.code in RETRY_CODES:
@@ -205,13 +213,18 @@ class AnthropicProvider(Provider):
                 sys_blocks.append({"type": "text", "text": dynamic})
         else:
             sys_blocks = [{"type": "text", "text": str(system) or "(none)", "cache_control": cache}]
-        converted = self._convert(messages, keep_thinking=bool(self._thinking_budget(messages)))
+        thinking = self.thinking if self._can_think(messages) else "default"
+        budget = int(self.thinking_budgets.get(thinking, 0) or 0) if thinking in ("low", "medium", "high") else 0
+        converted = self._convert(messages, keep_thinking=bool(budget) or thinking == "max")
         if converted and converted[-1]["content"]:
             last = converted[-1]["content"][-1]
             converted[-1]["content"][-1] = {**last, "cache_control": cache}
         body = {"model": self.model, "max_tokens": max_tokens, "system": sys_blocks, "messages": converted}
-        budget = self._thinking_budget(messages)
-        if budget:
+        if thinking == "max":
+            body["thinking"] = {"type": "adaptive"}
+            body["output_config"] = {"effort": "max"}
+        elif budget:
+            budget = max(1024, budget)
             body["thinking"] = {"type": "enabled", "budget_tokens": budget}
             body["max_tokens"] = max(max_tokens, budget + 4096)
         if tools:
@@ -223,20 +236,17 @@ class AnthropicProvider(Provider):
     def _headers(self):
         return {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
 
-    def _thinking_budget(self, messages) -> int:
-        """Extended thinking budget, or 0. In the middle of a tool loop the API needs the previous step's thinking
-        block back; if that step ran without thinking (the level was just switched), this step does too."""
-        budget = int(self.thinking_budgets.get(self.thinking, 0) or 0) if self.thinking in ("low", "medium", "high") else 0
-        if not budget:
-            return 0
+    @staticmethod
+    def _can_think(messages) -> bool:
+        """A tool reply cannot enable thinking mid-turn without the preceding thinking block."""
         last = next((m for m in reversed(messages) if m["role"] == "assistant"), None)
-        if last and last.get("tool_calls") and not last.get("thinking_blocks") and messages[-1]["role"] == "tool":
-            return 0
-        return max(1024, budget)
+        return not (last and last.get("tool_calls") and not last.get("thinking_blocks")
+                    and messages[-1]["role"] == "tool")
 
     def _stream(self, system, messages, tools, max_tokens, on_text):
-        result, blocks = ChatResult(), {}
-        for ev in _sse(self.url, {**self._body(system, messages, tools, max_tokens), "stream": True}, self._headers()):
+        body = {**self._body(system, messages, tools, max_tokens), "stream": True}
+        result, blocks = ChatResult(request_settings=_request_settings(body, self.timeout)), {}
+        for ev in _sse(self.url, body, self._headers(), self.timeout):
             kind = ev.get("type")
             if kind == "message_start":
                 result.input_tokens, result.cached_tokens = _anthropic_usage((ev.get("message") or {}).get("usage", {}))
@@ -273,8 +283,9 @@ class AnthropicProvider(Provider):
         return result
 
     def _complete(self, system, messages, tools, max_tokens=4096):
-        data = _post(self.url, self._body(system, messages, tools, max_tokens), self._headers(), self.timeout, self.attempts)
-        result = ChatResult(stop_reason=data.get("stop_reason", ""))
+        body = self._body(system, messages, tools, max_tokens)
+        data = _post(self.url, body, self._headers(), self.timeout, self.attempts)
+        result = ChatResult(stop_reason=data.get("stop_reason", ""), request_settings=_request_settings(body, self.timeout))
         for block in data.get("content", []):
             if block.get("type") == "text":
                 result.text += block.get("text", "")
@@ -356,6 +367,8 @@ class OpenAICompatProvider(Provider):
             raise
 
     def _effort(self) -> str:
+        if self.thinking == "max":
+            raise ProviderError("adaptive max effort requires an Anthropic-compatible provider")
         return self.thinking if self.thinking in ("low", "medium", "high") and (self.url, self.model) not in _NO_EFFORT else ""
 
     def _body(self, system, messages, tools, max_tokens):
@@ -373,8 +386,8 @@ class OpenAICompatProvider(Provider):
 
     def _stream(self, system, messages, tools, max_tokens, on_text):
         body = {**self._body(system, messages, tools, max_tokens), "stream": True, "stream_options": {"include_usage": True}}
-        result, calls = ChatResult(), {}
-        for ev in _sse(self.url, body, self._headers()):
+        result, calls = ChatResult(request_settings=_request_settings(body, self.timeout)), {}
+        for ev in _sse(self.url, body, self._headers(), self.timeout):
             usage = ev.get("usage") or {}
             if usage:
                 result.input_tokens = usage.get("prompt_tokens", result.input_tokens)
@@ -405,10 +418,12 @@ class OpenAICompatProvider(Provider):
         return result
 
     def _complete(self, system, messages, tools, max_tokens=4096):
-        data = _post(self.url, self._body(system, messages, tools, max_tokens), self._headers(), self.timeout, self.attempts)
+        body = self._body(system, messages, tools, max_tokens)
+        data = _post(self.url, body, self._headers(), self.timeout, self.attempts)
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         result = ChatResult(text=msg.get("content") or "", stop_reason=choice.get("finish_reason", ""),
+                            request_settings=_request_settings(body, self.timeout),
                             reasoning=msg.get("reasoning_content") or "")
         for c in msg.get("tool_calls") or []:
             fn = c.get("function", {})
@@ -507,5 +522,15 @@ def build(model_spec: str, providers: list[dict]) -> Provider:
         built = OpenAICompatProvider(provider.get("api_key", ""), model, provider.get("base_url", ""))
     else:
         raise ProviderError(f"unknown kind of provider: {provider['type']}")
+    if "thinking" in provider:
+        level = provider["thinking"]
+        if level not in THINKING_LEVELS or (level == "max" and provider["type"] != "anthropic"):
+            raise ProviderError(f"unsupported thinking level {level!r} for {provider['type']}")
+        built.thinking = level
+    if "timeout" in provider:
+        timeout = provider["timeout"]
+        if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
+            raise ProviderError("provider timeout must be a positive, finite number of seconds")
+        built.timeout = timeout
     built.name = model_spec       # what a graph's description records, so the same model is found again
     return built

@@ -328,3 +328,11 @@ assert run(CountWords("count_words"), {"text": "ocean tides"}).last("count") == 
 | `spec` | `Catalog`, `SpecError`, `SpawnNode`, `dump`, `load` |
 
 `Schema` 描述允许的值。`Invalid` 表示发送时输出未通过检查，`NodeError` 表示节点错误，`OverBudget` 表示用量超限。`Transport` 是传输信封内容的扩展接口；`File` 实现路径协议，`FileOf` 限定端口接受的文件。`__version__` 给出安装版本。
+
+### 在交付前验证模型答案
+
+当服务返回 `max_tokens` 或 `length` 时，`AgentNode` 会以 `RunError` 停止。该响应不会触发下游节点或执行其中的工具调用。可以从 `agent.last_response["partial_text"]` 取得截断的正文。单输出节点收到空白的最终答案时，会按配置的次数要求修订。完整工具调用仍允许正文为空。
+
+对支持 Anthropic 自适应思考的模型，可设置 `provider.thinking = "max"`，并用 `AgentNode(..., max_tokens=...)` 指定输出上限。`provider.timeout` 以秒为单位，对流式和普通聊天均生效。提供方配置也支持 `thinking` 和 `timeout`。通过 `agent.last_response` 可以查看内置 HTTP 聊天提供方在最近一次响应对应的请求中实际发送的设置、停止原因与 token 用量。
+
+若下游必须收到经过专业验证的答案，可把检查函数挂到输出端口，例如 `Port("proof", str, check=verify, repairs=1)`。成功时返回 `True`，失败时返回供模型修订的诊断文本。将 Lean 4 加入 PATH 后，在仓库根目录运行 `python examples/review/lean_proof.py`。示例使用脚本模拟模型，把真实编译错误传回节点，待 Lean 接受修订证明后才输出。
